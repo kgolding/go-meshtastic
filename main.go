@@ -8,19 +8,17 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
+	pb "buf.build/gen/go/meshtastic/protobufs/protocolbuffers/go/meshtastic"
 	"go.bug.st/serial"
-	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/encoding/prototext"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -97,24 +95,19 @@ func main() {
 
 	// Request device configuration and initialise
 	// the stream of packets from the radio.
-	// ToRadio.want_config_id = 12345 (field 3).
-	configRequest := protowire.AppendTag(
-		nil, 3, protowire.VarintType)
-	configRequest = protowire.AppendVarint(
-		configRequest, 12345)
-
-	if err := writeFrame(port, configRequest); err != nil {
+	if err := sendToRadio(port, &pb.ToRadio{
+		PayloadVariant: &pb.ToRadio_WantConfigId{WantConfigId: 12345},
+	}); err != nil {
 		// On fatal errors during initialization, exit cleanly
 		log.Fatalf("failed to send config request: %v", err)
 	}
+	dbg("sent want_config_id")
 
-	dbg("sent want_config_id: % x", configRequest)
-
-	// Keep the serial API session alive: send
-	// ToRadio.heartbeat (field 7, empty message).
+	// Keep the serial API session alive with a periodic heartbeat.
 	// NOTE: This goroutine will exit if shutdown is triggered.
-	heartbeat := protowire.AppendTag(nil, 7, protowire.BytesType)
-	heartbeat = protowire.AppendBytes(heartbeat, nil)
+	heartbeat := &pb.ToRadio{
+		PayloadVariant: &pb.ToRadio_Heartbeat{Heartbeat: &pb.Heartbeat{}},
+	}
 
 	go func() {
 		ticker := time.NewTicker(60 * time.Second)
@@ -124,7 +117,7 @@ func main() {
 			case <-shutdownCtx.Done():
 				return
 			case <-ticker.C:
-				if err := writeFrame(port, heartbeat); err != nil {
+				if err := sendToRadio(port, heartbeat); err != nil {
 					log.Printf("heartbeat error: %v", err)
 					continue
 				}
@@ -249,373 +242,124 @@ func readFrame(r io.Reader) ([]byte, error) {
 	}
 }
 
-// findBytes extracts a length-delimited protobuf field.
-func findBytes(
-	data []byte, field protowire.Number,
-) ([]byte, bool, error) {
-	for len(data) > 0 {
-		num, typ, n := protowire.ConsumeTag(data)
-		if n < 0 {
-			return nil, false, protowire.ParseError(n)
-		}
-		data = data[n:]
-
-		if num == field && typ == protowire.BytesType {
-			value, n := protowire.ConsumeBytes(data)
-			if n < 0 {
-				return nil, false, protowire.ParseError(n)
-			}
-			return value, true, nil
-		}
-
-		n = protowire.ConsumeFieldValue(num, typ, data)
-		if n < 0 {
-			return nil, false, protowire.ParseError(n)
-		}
-		data = data[n:]
+// sendToRadio marshals a ToRadio message and writes it as one frame.
+func sendToRadio(w io.Writer, msg *pb.ToRadio) error {
+	b, err := proto.Marshal(msg)
+	if err != nil {
+		return fmt.Errorf("marshal ToRadio: %w", err)
 	}
-	return nil, false, nil
-}
-
-// findVarint extracts an integer protobuf field.
-func findVarint(
-	data []byte, field protowire.Number,
-) (uint64, bool, error) {
-	for len(data) > 0 {
-		num, typ, n := protowire.ConsumeTag(data)
-		if n < 0 {
-			return 0, false, protowire.ParseError(n)
-		}
-		data = data[n:]
-
-		if num == field && typ == protowire.VarintType {
-			value, n := protowire.ConsumeVarint(data)
-			if n < 0 {
-				return 0, false, protowire.ParseError(n)
-			}
-			return value, true, nil
-		}
-
-		n = protowire.ConsumeFieldValue(num, typ, data)
-		if n < 0 {
-			return 0, false, protowire.ParseError(n)
-		}
-		data = data[n:]
-	}
-	return 0, false, nil
-}
-
-// findFixed32 extracts a 32-bit protobuf field.
-func findFixed32(
-	data []byte, field protowire.Number,
-) (uint32, bool, error) {
-	for len(data) > 0 {
-		num, typ, n := protowire.ConsumeTag(data)
-		if n < 0 {
-			return 0, false, protowire.ParseError(n)
-		}
-		data = data[n:]
-
-		if num == field && typ == protowire.Fixed32Type {
-			value, n := protowire.ConsumeFixed32(data)
-			if n < 0 {
-				return 0, false, protowire.ParseError(n)
-			}
-			return value, true, nil
-		}
-
-		n = protowire.ConsumeFieldValue(num, typ, data)
-		if n < 0 {
-			return 0, false, protowire.ParseError(n)
-		}
-		data = data[n:]
-	}
-	return 0, false, nil
+	return writeFrame(w, b)
 }
 
 // handleFromRadio decodes:
 // FromRadio.packet -> MeshPacket.decoded -> Data
 func handleFromRadio(frame []byte) error {
-	if debug {
-		dbg("FromRadio: %s", describeFields(frame, fromRadioFields))
+	var msg pb.FromRadio
+	if err := proto.Unmarshal(frame, &msg); err != nil {
+		return fmt.Errorf("unmarshal FromRadio: %w", err)
+	}
+	dbg("FromRadio: %s", textOpts.Format(&msg))
+
+	packet := msg.GetPacket()
+	if packet == nil {
+		return nil
 	}
 
-	// FromRadio.packet = field 2.
-	packet, ok, err := findBytes(frame, 2)
-	if err != nil || !ok {
-		return err
-	}
-
-	if debug {
-		dbg("  MeshPacket: %s", describeFields(packet, meshPacketFields))
-		if _, enc, _ := findBytes(packet, 5); enc {
-			dbg("  packet is ENCRYPTED (node could not decrypt: channel/key mismatch?)")
-		}
-	}
-
-	// MeshPacket.from = fixed32 field 1.
-	sender, _, err := findFixed32(packet, 1)
-	if err != nil {
-		return err
-	}
-
-	// MeshPacket.rx_time = fixed32 field 7 (Unix seconds,
-	// set by the receiving node). Fall back to local time.
+	// rx_time is set by the receiving node; fall back to local time.
 	received := time.Now()
-	if rxTime, ok, _ := findFixed32(packet, 7); ok && rxTime != 0 {
-		received = time.Unix(int64(rxTime), 0)
+	if rx := packet.GetRxTime(); rx != 0 {
+		received = time.Unix(int64(rx), 0)
 	}
-	prefix := fmt.Sprintf("%s !%08x", received.Format("2006-01-02 15:04:05"), sender)
+	prefix := fmt.Sprintf("%s !%08x", received.Format("2006-01-02 15:04:05"), packet.GetFrom())
 
-	// MeshPacket.decoded = field 4.
-	decoded, ok, err := findBytes(packet, 4)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		// MeshPacket.encrypted = field 5.
-		if enc, ok, _ := findBytes(packet, 5); ok {
+	decoded := packet.GetDecoded()
+	if decoded == nil {
+		if enc := packet.GetEncrypted(); enc != nil {
+			dbg("  packet is ENCRYPTED (node could not decrypt: channel/key mismatch?)")
 			fmt.Printf("%s [ENCRYPTED] %d bytes (no key for this channel)\n", prefix, len(enc))
 		}
 		return nil
 	}
 
-	if debug {
-		dbg("  Data: %s", describeFields(decoded, dataFields))
-	}
-
-	// Data.portnum = field 1 (absent means 0 / UNKNOWN).
-	portnum, _, err := findVarint(decoded, 1)
-	if err != nil {
-		return err
-	}
-	dbg("  portnum %d (%s)", portnum, portName(portnum))
-
-	// Data.payload = field 2.
-	payload, _, err := findBytes(decoded, 2)
-	if err != nil {
-		return err
-	}
-
-	fmt.Printf("%s [%s] %s\n", prefix, portName(portnum), formatPayload(portnum, payload))
+	port := decoded.GetPortnum()
+	fmt.Printf("%s [%s] %s\n", prefix, portName(port), formatPayload(port, decoded.GetPayload()))
 	return nil
 }
 
-// ---- debugging helpers ----
+// textOpts renders messages on a single line for logs/output.
+var textOpts = prototext.MarshalOptions{EmitUnknown: true}
 
-var fromRadioFields = map[protowire.Number]string{
-	1: "id", 2: "packet", 3: "my_info", 4: "node_info", 5: "config",
-	6: "log_record", 7: "config_complete_id", 8: "rebooted",
-	9: "moduleConfig", 10: "channel", 11: "queueStatus",
-	12: "xmodemPacket", 13: "metadata", 14: "mqttClientProxyMessage",
-	15: "fileInfo", 16: "clientNotification", 17: "deviceuiConfig",
+// portName gives the PortNum name without the "_APP" suffix.
+func portName(p pb.PortNum) string {
+	return strings.TrimSuffix(p.String(), "_APP")
 }
 
-var meshPacketFields = map[protowire.Number]string{
-	1: "from", 2: "to", 3: "channel", 4: "decoded", 5: "encrypted",
-	6: "id", 7: "rx_time", 8: "rx_snr", 9: "hop_limit", 10: "want_ack",
-	11: "priority", 12: "rx_rssi", 14: "via_mqtt", 15: "hop_start",
-	16: "public_key", 17: "pki_encrypted",
-}
-
-var dataFields = map[protowire.Number]string{
-	1: "portnum", 2: "payload", 3: "want_response", 4: "dest",
-	5: "source", 6: "request_id", 7: "reply_id", 8: "emoji", 9: "bitfield",
-}
-
-var portNames = map[uint64]string{
-	0: "UNKNOWN", 1: "TEXT_MESSAGE", 2: "REMOTE_HARDWARE", 3: "POSITION",
-	4: "NODEINFO", 5: "ROUTING", 6: "ADMIN", 7: "TEXT_MESSAGE_COMPRESSED",
-	8: "WAYPOINT", 9: "AUDIO", 10: "DETECTION_SENSOR", 11: "ALERT",
-	12: "KEY_VERIFICATION", 32: "REPLY", 33: "IP_TUNNEL", 34: "PAXCOUNTER",
-	35: "STORE_FORWARD_PLUSPLUS", 64: "SERIAL", 65: "STORE_FORWARD",
-	66: "RANGE_TEST", 67: "TELEMETRY", 68: "ZPS", 69: "SIMULATOR",
-	70: "TRACEROUTE", 71: "NEIGHBORINFO", 72: "ATAK_PLUGIN",
-	73: "MAP_REPORT", 74: "POWERSTRESS", 76: "RETICULUM_TUNNEL",
-	77: "CAYENNE", 256: "PRIVATE", 257: "ATAK_FORWARDER",
-}
-
-func portName(p uint64) string {
-	if name, ok := portNames[p]; ok {
-		return name
-	}
-	return fmt.Sprintf("PORT_%d", p)
+// payloadTypes maps ports to the protobuf message carried in Data.payload.
+var payloadTypes = map[pb.PortNum]func() proto.Message{
+	pb.PortNum_REMOTE_HARDWARE_APP:        func() proto.Message { return &pb.HardwareMessage{} },
+	pb.PortNum_POSITION_APP:               func() proto.Message { return &pb.Position{} },
+	pb.PortNum_NODEINFO_APP:               func() proto.Message { return &pb.User{} },
+	pb.PortNum_ROUTING_APP:                func() proto.Message { return &pb.Routing{} },
+	pb.PortNum_ADMIN_APP:                  func() proto.Message { return &pb.AdminMessage{} },
+	pb.PortNum_WAYPOINT_APP:               func() proto.Message { return &pb.Waypoint{} },
+	pb.PortNum_KEY_VERIFICATION_APP:       func() proto.Message { return &pb.KeyVerification{} },
+	pb.PortNum_PAXCOUNTER_APP:             func() proto.Message { return &pb.Paxcount{} },
+	pb.PortNum_STORE_FORWARD_PLUSPLUS_APP: func() proto.Message { return &pb.StoreForwardPlusPlus{} },
+	pb.PortNum_STORE_FORWARD_APP:          func() proto.Message { return &pb.StoreAndForward{} },
+	pb.PortNum_TELEMETRY_APP:              func() proto.Message { return &pb.Telemetry{} },
+	pb.PortNum_TRACEROUTE_APP:             func() proto.Message { return &pb.RouteDiscovery{} },
+	pb.PortNum_NEIGHBORINFO_APP:           func() proto.Message { return &pb.NeighborInfo{} },
+	pb.PortNum_MAP_REPORT_APP:             func() proto.Message { return &pb.MapReport{} },
 }
 
 // formatPayload renders a Data.payload according to its port.
-func formatPayload(portnum uint64, payload []byte) string {
-	switch portnum {
-	case 1, 10, 11, 64, 66: // plain-text payloads
+func formatPayload(port pb.PortNum, payload []byte) string {
+	switch port {
+	case pb.PortNum_TEXT_MESSAGE_APP, pb.PortNum_DETECTION_SENSOR_APP,
+		pb.PortNum_ALERT_APP, pb.PortNum_SERIAL_APP, pb.PortNum_RANGE_TEST_APP:
 		return string(payload)
-	case 3:
-		return formatPosition(payload)
-	case 4:
-		return formatUser(payload)
 	}
 	if len(payload) == 0 {
 		return "(empty)"
 	}
-	if s, ok := protoToString(payload, 0); ok {
-		return s
+	newMsg, ok := payloadTypes[port]
+	if !ok {
+		return "0x" + hex.EncodeToString(payload)
 	}
-	return "0x" + hex.EncodeToString(payload)
+	msg := newMsg()
+	if err := proto.Unmarshal(payload, msg); err != nil {
+		return fmt.Sprintf("<bad %s: %v> 0x%s", portName(port), err, hex.EncodeToString(payload))
+	}
+	switch m := msg.(type) {
+	case *pb.Position:
+		return formatPosition(m)
+	case *pb.User:
+		return formatUser(m)
+	}
+	return textOpts.Format(msg)
 }
 
-// formatPosition decodes meshtastic.Position.
-func formatPosition(b []byte) string {
+func formatPosition(p *pb.Position) string {
 	var parts []string
-	lat, okLat, _ := findFixed32(b, 1) // sfixed32 latitude_i (1e-7 deg)
-	lon, okLon, _ := findFixed32(b, 2) // sfixed32 longitude_i
-	if okLat && okLon {
+	if p.LatitudeI != nil && p.LongitudeI != nil {
 		parts = append(parts, fmt.Sprintf("lat=%.7f lon=%.7f",
-			float64(int32(lat))/1e7, float64(int32(lon))/1e7))
+			float64(p.GetLatitudeI())/1e7, float64(p.GetLongitudeI())/1e7))
 	}
-	if alt, ok, _ := findVarint(b, 3); ok {
-		parts = append(parts, fmt.Sprintf("alt=%dm", int32(alt)))
+	if p.Altitude != nil {
+		parts = append(parts, fmt.Sprintf("alt=%dm", p.GetAltitude()))
 	}
-	if sats, ok, _ := findVarint(b, 19); ok {
-		parts = append(parts, fmt.Sprintf("sats=%d", sats))
+	if s := p.GetSatsInView(); s != 0 {
+		parts = append(parts, fmt.Sprintf("sats=%d", s))
 	}
 	if len(parts) == 0 {
-		s, _ := protoToString(b, 0)
-		return s
+		return textOpts.Format(p)
 	}
 	return strings.Join(parts, " ")
 }
 
-// formatUser decodes meshtastic.User.
-func formatUser(b []byte) string {
-	id, _, _ := findBytes(b, 1)
-	long, _, _ := findBytes(b, 2)
-	short, _, _ := findBytes(b, 3)
-	out := fmt.Sprintf("id=%s long=%q short=%q", id, long, short)
-	if hw, ok, _ := findVarint(b, 5); ok {
-		out += fmt.Sprintf(" hw_model=%d", hw)
-	}
-	return out
-}
-
-// protoToString generically decodes an unknown protobuf
-// message as {field=value ...}, recursing into nested
-// messages. fixed32 values are shown as floats (as used by
-// Meshtastic telemetry) unless they only make sense as integers.
-func protoToString(b []byte, depth int) (string, bool) {
-	var parts []string
-	for len(b) > 0 {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 || num <= 0 {
-			return "", false
-		}
-		b = b[n:]
-		var val string
-		switch typ {
-		case protowire.VarintType:
-			v, m := protowire.ConsumeVarint(b)
-			n = m
-			val = fmt.Sprintf("%d", int64(v))
-		case protowire.Fixed32Type:
-			v, m := protowire.ConsumeFixed32(b)
-			n = m
-			// Could be a float or an integer (e.g. a
-			// timestamp); pick whichever looks sane.
-			f := math.Float32frombits(v)
-			if a := math.Abs(float64(f)); f == 0 || (a > 1e-4 && a < 1e7) {
-				val = fmt.Sprintf("%g", f)
-			} else {
-				val = fmt.Sprintf("%d", v)
-			}
-		case protowire.Fixed64Type:
-			v, m := protowire.ConsumeFixed64(b)
-			n = m
-			val = fmt.Sprintf("%d", v)
-		case protowire.BytesType:
-			v, m := protowire.ConsumeBytes(b)
-			n = m
-			if m >= 0 {
-				val = formatBytesValue(v, depth)
-			}
-		default:
-			return "", false
-		}
-		if n < 0 {
-			return "", false
-		}
-		b = b[n:]
-		parts = append(parts, fmt.Sprintf("%d=%s", num, val))
-	}
-	return "{" + strings.Join(parts, " ") + "}", true
-}
-
-func formatBytesValue(v []byte, depth int) string {
-	if len(v) > 0 && isPrintable(v) {
-		return strconv.Quote(string(v))
-	}
-	if depth < 5 && len(v) > 0 {
-		if s, ok := protoToString(v, depth+1); ok {
-			return s
-		}
-	}
-	return "0x" + hex.EncodeToString(v)
-}
-
-func isPrintable(b []byte) bool {
-	if !utf8.Valid(b) {
-		return false
-	}
-	for _, r := range string(b) {
-		if !unicode.IsPrint(r) && r != '\n' && r != '\t' {
-			return false
-		}
-	}
-	return true
-}
-
-// describeFields lists the top-level fields of a protobuf message.
-func describeFields(data []byte, names map[protowire.Number]string) string {
-	var parts []string
-	for len(data) > 0 {
-		num, typ, n := protowire.ConsumeTag(data)
-		if n < 0 {
-			parts = append(parts, fmt.Sprintf("<bad tag: %v>", protowire.ParseError(n)))
-			break
-		}
-		data = data[n:]
-
-		name := names[num]
-		if name == "" {
-			name = fmt.Sprintf("#%d", num)
-		}
-
-		var val string
-		switch typ {
-		case protowire.VarintType:
-			v, m := protowire.ConsumeVarint(data)
-			n = m
-			val = fmt.Sprintf("%d", int64(v)) // show negative int32s (e.g. rx_rssi) correctly
-		case protowire.Fixed32Type:
-			v, m := protowire.ConsumeFixed32(data)
-			n = m
-			val = fmt.Sprintf("0x%08x", v)
-		case protowire.Fixed64Type:
-			v, m := protowire.ConsumeFixed64(data)
-			n = m
-			val = fmt.Sprintf("0x%016x", v)
-		case protowire.BytesType:
-			v, m := protowire.ConsumeBytes(data)
-			n = m
-			val = fmt.Sprintf("[%d bytes] %s", len(v), hexPreview(v, 24))
-		default:
-			n = protowire.ConsumeFieldValue(num, typ, data)
-			val = fmt.Sprintf("<wire type %d>", typ)
-		}
-		if n < 0 {
-			parts = append(parts, fmt.Sprintf("%s=<parse error: %v>", name, protowire.ParseError(n)))
-			break
-		}
-		data = data[n:]
-		parts = append(parts, name+"="+val)
-	}
-	return strings.Join(parts, " ")
+func formatUser(u *pb.User) string {
+	return fmt.Sprintf("id=%s long=%q short=%q hw_model=%s",
+		u.GetId(), u.GetLongName(), u.GetShortName(), u.GetHwModel())
 }
 
 func hexPreview(b []byte, max int) string {
