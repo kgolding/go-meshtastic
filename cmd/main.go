@@ -9,7 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"go-meshtastic/meshtastic"
+	meshtastic "go-meshtastic"
 )
 
 func main() {
